@@ -14,7 +14,7 @@ import {
   getCountFromServer
 } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 import { ref, uploadBytes, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js";
-import { analyzePdf, blankFields, promptFor, fileSha256, DUP_PROMPT } from './pdf-check.js';
+import { analyzePdf, blankFields, promptFor, fileSha256, DUP_PROMPT, isAnswerSheet, answerSheetCheck } from './pdf-check.js';
 import { state } from './auth.js';
 import { GROUPS, usesGroups, lessonOf, groupOf, cleanLessonTitle, getLesson, getCachedHomework, lessonItemIds, setMyGroup } from './groups.js';
 
@@ -44,6 +44,18 @@ function questionPdfUrls(subject, homeworkId) {
   return urls.slice(0, 4);
 }
 
+// The answer files of a homework (and of the same lesson's other groups), from the posts the browser already has:
+// no extra reads. pdf-check.js compares the student's file with them to spot the answer sheet handed in as their work.
+function answerFilesFor(subject, homeworkId) {
+  const ids = new Set(lessonItemIds(subject, homeworkId));
+  const out = [];
+  for (const it of getCachedHomework(subject) || []) {
+    if (!ids.has(it._id)) continue;
+    for (const a of it.answers || []) if (a && a.url && !out.some((x) => x.url === a.url)) out.push(a);
+  }
+  return out.slice(0, 5);
+}
+
 // Uploads the files picked in the "Homework answers" field and returns [{ url, name, kind }] (PDFs and images, up to 5).
 // They are saved on the post as `answers`; students only get the links once the deadline has passed (render.js).
 async function uploadAnswerFiles(subject, btn) {
@@ -60,7 +72,8 @@ async function uploadAnswerFiles(subject, btn) {
     const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const storageRef = ref(storage, `homework-answers/${subject}/${Date.now()}_${safe}`);
     const snapshot = await uploadBytes(storageRef, file);
-    out.push({ url: await getDownloadURL(snapshot.ref), name: file.name, kind: file.type === 'application/pdf' ? 'pdf' : 'image' });
+    const sha256 = file.type === 'application/pdf' ? await fileSha256(file) : null;     // lets a student's file be compared with it later, for free
+    out.push({ url: await getDownloadURL(snapshot.ref), name: file.name, kind: file.type === 'application/pdf' ? 'pdf' : 'image', ...(sha256 ? { sha256 } : {}) });
   }
   return out;
 }
@@ -429,10 +442,12 @@ async function submitHomework(subject) {
         const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
         const storageRef = ref(storage, `homework-answers/${subject}/${Date.now()}_${safe}`);
         const snapshot = await uploadBytes(storageRef, file);
+        const sha256 = file.type === 'application/pdf' ? await fileSha256(file) : null;
         answers.push({
           url: await getDownloadURL(snapshot.ref),
           name: file.name,
-          kind: file.type === 'application/pdf' ? 'pdf' : 'image'
+          kind: file.type === 'application/pdf' ? 'pdf' : 'image',
+          ...(sha256 ? { sha256 } : {})
         });
       }
     }
@@ -611,7 +626,8 @@ export async function submitStudentWork(subject, homeworkId, title = '', hwCode 
 
   // Blank-file check. It runs in the browser; if it cannot run, nothing changes for the student.
   btn.textContent = 'Checking file…';
-  const check = await analyzePdf(picked, { references: questionPdfUrls(subject, homeworkId) });
+  let check = await analyzePdf(picked, { references: questionPdfUrls(subject, homeworkId) });
+  if (await isAnswerSheet(picked, answerFilesFor(subject, homeworkId))) check = answerSheetCheck(check);
   const worry = check.ok && check.blank ? promptFor(check) : ((await otherCopies(picked)) > 0 ? DUP_PROMPT : '');
   if (worry && !window.confirm(worry)) {
     btn.disabled = false;
@@ -713,7 +729,8 @@ export async function submitReplacement(subject, homeworkId, deadlineId) {
 
   btn.disabled = true;
   btn.textContent = 'Checking file…';
-  const check = await analyzePdf(file, { references: questionPdfUrls(subject, deadlineId || homeworkId) });
+  let check = await analyzePdf(file, { references: questionPdfUrls(subject, deadlineId || homeworkId) });
+  if (await isAnswerSheet(file, answerFilesFor(subject, deadlineId || homeworkId))) check = answerSheetCheck(check);
   const worry = check.ok && check.blank ? promptFor(check) : ((await otherCopies(file)) > 0 ? DUP_PROMPT : '');
   if (worry && !window.confirm(worry)) {
     btn.disabled = false;

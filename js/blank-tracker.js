@@ -1,13 +1,16 @@
 // Admin tool: homework PDFs that need a look. Same layout as "Missed lessons".
 //   - Empty file / just the homework sheet: flagged in the student's browser when they submit (see pdf-check.js)
-//   - Same file as another student: flagged on the server (functions/duplicates.js)
+//   - Same file as another student: flagged on the server (functions/duplicates.js). Both students are listed.
+//   - The homework ANSWER sheet handed in as the student's work: flagged in the student's browser (pdf-check.js, isAnswerSheet)
+// Every file can also be deleted for good ("Delete submission"): the student then sees that homework as not submitted.
 // Two choices per file:  "File is fine" (a mistake, forgotten)  or  "Student contacted" (a real offence: it is counted in the
 // "Repeat offenses" tab). Both are saved for all admins in the blankAcks collection.
 // Kept in this browser only: the phone numbers for the WhatsApp buttons (the same ones as Missed lessons).
-import { db, esc, toast } from './config.js';
+import { db, storage, esc, toast } from './config.js';
 import {
-  collection, getDocs, getDoc, doc, query, where, orderBy, limit, setDoc, deleteField, serverTimestamp
+  collection, getDocs, getDoc, doc, query, where, orderBy, limit, setDoc, deleteDoc, updateDoc, deleteField, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { ref, deleteObject } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js";
 import { state } from './auth.js';
 import { openModal } from './modal.js';
 import { GROUPS, usesGroups, cleanLessonTitle } from './groups.js';
@@ -25,8 +28,9 @@ const REPEAT = 'repeat';
 const INTRO = (me) => `Hello, I’m *${me}*, Mr. Boules’s assistant.`;
 const THANKS = 'Thank you for your cooperation.';
 const MESSAGE = {
-  blank: (r, me) => `${INTRO(me)} The file you submitted for ${hwName(r)} appears to be empty. Please check it and send us the correct file. ${THANKS}`,
-  dup: (r, me) => `${INTRO(me)} The file you submitted for ${hwName(r)} is identical to a file another student submitted. Please make sure you submit your own work. ${THANKS}`,
+  blank: (r, me) => `${INTRO(me)} The file you submitted for ${hwName(r)} appears to be empty. This is unacceptable, and your parent will be contacted next time this happens. ${THANKS}`,
+  dup: (r, me) => `${INTRO(me)} The file you submitted for ${hwName(r)} is identical to a file another student submitted and this is unacceptable. Please make sure you submit your own work. Your homework is marked as missed, and your parent will be contacted next time this happens. ${THANKS}`,
+  answer: (r, me) => `${INTRO(me)} The file you submitted for ${hwName(r)} is the homework answer sheet and this is unacceptable. Please make sure you submit your own work. Your homework is marked as missed, and your parent will be contacted next time this happens. ${THANKS}`,
   repeat: (list, me) => `${INTRO(me)} The files you submitted for ${list} were empty or did not contain your own work. Please make sure you submit your own work for every homework. ${THANKS}`,
 };
 
@@ -44,7 +48,7 @@ const hwShort = (r) => (r.hwCode ? String(r.hwCode).toUpperCase() : hwName(r));
 const urlHash = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(36); };
 
 const freshView = () => ({
-  subject: 'olcam', group: 'all', mode: 'list', rows: null, acks: {}, ids: {}, msg: '', imp: null, contacts: loadContacts(), repeatFlat: [],
+  subject: 'olcam', group: 'all', mode: 'list', rows: null, acks: {}, ids: {}, msg: '', imp: null, contacts: loadContacts(), repeatFlat: [], deleted: new Set(),
 });
 let view = freshView();
 const el = (id) => document.getElementById(id);
@@ -77,7 +81,8 @@ export async function openBlankTracker() {
     <details style="font-size:11.5px;color:var(--paper-text-faint);margin-top:10px;">
       <summary style="cursor:pointer;">How this works</summary>
       <div style="margin-top:6px;line-height:1.5;">
-        Files are flagged when no page has writing, when the file is just the homework sheet, or when it is identical to another student's file.<br>
+        Files are flagged when no page has writing or the file is just the question sheet (<b>Empty file</b>), when it is identical to another student's file (<b>Duplicate</b>, both students are listed), or when it is the homework answer sheet (<b>Answer sheet</b>).<br>
+        <b>Delete submission</b> erases the file and its record for good, so the student sees that homework as missed.<br>
         <b>File is fine</b>: it was a mistake, it is forgotten. <b>Student contacted</b>: it counts as an offence and moves to <b>Repeat offenses</b>.<br>
         The empty/sheet check runs in the student's browser when they submit, so older files are not checked, and re-printed or scanned copies of the sheet are not recognised.
         Phone numbers are saved only in this browser and are shared with Missed lessons.
@@ -170,6 +175,7 @@ async function load() {
     view.acks = acks;
     view.ids = ids;
     view.flagged = flagged;
+    view.deleted = new Set();      // what the database says now is the truth (a student who submits again gets the same record id)
     view.rows = Object.values(flagged)
       .map((x) => ({ ...x, email: lc(x.email), id: ids[lc(x.email)] || '' }))
       .filter((x) => !ackFor(x) || !(ackFor(x).ok || ackFor(x).contacted))      // already ticked files stay hidden; a replaced file is a new file
@@ -226,9 +232,15 @@ function whatsappFor(who, text, label) {
   return c && c.student ? waButton(waLink(c.student, text), label) : noNumber;
 }
 
-const kindOf = (r) => (r.dup ? 'dup' : (r.blankInfo && r.blankInfo.kind === 'copy' ? 'copy' : 'empty'));
-const KIND_LABEL = { empty: 'Empty', copy: 'Sheet only', dup: 'Same file' };
-const KIND_COLOR = { empty: '#b3261e', copy: '#8a6d1d', dup: '#1565c0' };
+// The three cases: 1) an empty file (nothing written, or just the question sheet)  2) the same file as another student  3) the answer sheet
+const kindOf = (r) => {
+  if (r.dup) return 'dup';
+  const k = r.blankInfo && r.blankInfo.kind;
+  return k === 'answer' ? 'answer' : (k === 'copy' ? 'copy' : 'empty');
+};
+const KIND_LABEL = { empty: 'Empty file', copy: 'Empty file', dup: 'Duplicate', answer: 'Answer sheet' };
+const KIND_COLOR = { empty: '#b3261e', copy: '#b3261e', dup: '#1565c0', answer: '#6a3fa0' };
+const MESSAGE_FOR = { empty: MESSAGE.blank, copy: MESSAGE.blank, dup: MESSAGE.dup, answer: MESSAGE.answer };
 
 function pill(label, on, color, onclick) {
   return `<button onclick="${onclick}" style="font-family:${FONT};font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;cursor:pointer;
@@ -252,49 +264,95 @@ function tabsHtml(pending) {
     + `</div>`;
 }
 
+// The students involved in one flagged file: the student whose file it is and, for a duplicate, everyone who sent the same file
+// (the server saved them on the flagged file as dupOf). Whoever sent it first comes first. Nothing is read to build this.
+function partiesOf(r, kind) {
+  const ms = (t) => (t && typeof t.toMillis === 'function' ? t.toMillis() : 0);
+  const list = [{ main: true, subId: r.subId, email: lc(r.email), id: r.id || '', group: r.group, url: r.url || '', path: r.path || '', at: stamp(r), deleted: view.deleted.has(r.subId) }];
+  if (kind === 'dup') {
+    (r.dupOf || []).forEach((o) => {
+      if (!o || !o.email) return;
+      list.push({ main: false, subId: o.subId || '', email: lc(o.email), id: view.ids[lc(o.email)] || '', group: o.group, url: o.url || '', path: '', at: ms(o.submittedAt), deleted: !!o.deleted || view.deleted.has(o.subId) });
+    });
+    list.sort((a, b) => (a.at || 9e15) - (b.at || 9e15));
+  }
+  return list;
+}
+
+const smallBtn = (extra) => `display:inline-flex;align-items:center;gap:6px;text-decoration:none;font-family:${FONT};font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;white-space:nowrap;cursor:pointer;${extra}`;
+const openPdfBtn = (url) => `<a href="${esc(url)}" target="_blank" rel="noopener" style="${smallBtn('background:#1f1b16;color:#fff;')}"><i class="ti ti-file-type-pdf"></i> Open PDF ↗</a>`;
+const deleteBtn = (idx, i) => `<button onclick="window.btDelete(${idx}, ${i})" style="${smallBtn('border:1px solid #b3261e;background:#fff;color:#b3261e;')}"><i class="ti ti-trash"></i> Delete submission</button>`;
+const deletedTag = `<span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px;background:#ece8df;color:#6b655a;vertical-align:middle;">Submission deleted</span>`;
+
 function rowHtml(r, idx) {
   const a = ackFor(r) || {};
   const done = !!(a.ok || a.contacted);
   const kind = kindOf(r);
+  const parties = partiesOf(r, kind);
+  const allGone = parties.every((p) => p.deleted);
   const bi = r.blankInfo && !r.blankInfo.unchecked ? r.blankInfo : null;
-  const pages = kind !== 'dup' && bi ? ` · ${bi.pages} page${bi.pages === 1 ? '' : 's'}` : '';
-  const g = usesGroups(r.subject || view.subject) && normG(r.group) ? ` · Group ${esc(normG(r.group))}` : '';
+  const pages = (kind === 'empty' || kind === 'copy') && bi ? ` · ${bi.pages} page${bi.pages === 1 ? '' : 's'}` : '';
+  const detail = kind === 'copy' ? ' · only the question sheet' : '';
+  const grp = (x) => (usesGroups(r.subject || view.subject) && normG(x.group) ? ` · Group ${esc(normG(x.group))}` : '');
   const prior = offencesOf(r.email, r.subject || view.subject).filter((o) => o.url !== r.url);
   const me = adminName();
-
-  let other = '', otherBtn = '';
-  if (kind === 'dup' && r.dupOf && r.dupOf.length) {
-    const o = r.dupOf[0];
-    const oid = view.ids[lc(o.email)] || '';
-    other = `<div style="font-size:12px;margin-top:2px;">Same as <b>${esc(oid || '(no id)')} · ${esc(o.email)}</b> (${esc(o.hwCode ? String(o.hwCode).toUpperCase() : 'HW')})
-      <a href="${esc(o.url)}" target="_blank" rel="noopener" style="text-decoration:underline;">their PDF ↗</a>${r.dupOf.length > 1 ? ` +${r.dupOf.length - 1} more` : ''}</div>`;
-    otherBtn = whatsappFor({ id: oid }, MESSAGE.dup(r, me), 'Other student');
-  }
-  const text = kind === 'dup' ? MESSAGE.dup(r, me) : MESSAGE.blank(r, me);
-
-  return `
-    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:12px 0;border-top:1px solid var(--paper-line,#e5e0d6);${done ? 'opacity:.5;' : ''}">
-      <div style="min-width:0;flex:1;">
-        <div style="font-family:${FONT};font-weight:700;font-size:15px;color:#1f1b16;word-break:break-word;">
-          ${esc(r.id || '(no id)')} · ${esc(r.email)}
-          <span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px;color:#fff;background:${KIND_COLOR[kind]};vertical-align:middle;">${KIND_LABEL[kind]}</span>
-        </div>
-        <div style="font-size:12.5px;margin-top:2px;">${esc(hwName(r))}${r.hwCode ? ` (${esc(String(r.hwCode).toUpperCase())})` : ''}${g}
-          <span style="color:var(--paper-text-faint);">${esc(pages)}${when(r) ? ' · ' + esc(when(r)) : ''}</span></div>
-        ${other}
-        ${prior.length ? `<div style="font-size:12px;color:#b3261e;margin-top:2px;">Earlier: ${prior.map((o) => esc(offenceLabel(o))).join(' · ')}</div>` : ''}
+  const text = MESSAGE_FOR[kind](r, me);
+  const code = r.hwCode ? ` (${esc(String(r.hwCode).toUpperCase())})` : '';
+  const badge = `<span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px;color:#fff;background:${KIND_COLOR[kind]};vertical-align:middle;">${KIND_LABEL[kind]}</span>`;
+  const priorHtml = prior.length ? `<div style="font-size:12px;color:#b3261e;margin-top:2px;">Earlier: ${prior.map((o) => esc(offenceLabel(o))).join(' · ')}</div>` : '';
+  const pills = `
         <div style="display:flex;gap:6px;margin-top:8px;">
           ${pill('File is fine', !!a.ok, '#2e7d32', `window.btMark(${idx}, 'ok')`)}
           ${pill('Student contacted', !!a.contacted, '#1f1b16', `window.btMark(${idx}, 'contacted')`)}
+        </div>`;
+  const wrapStyle = `display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:12px 0;border-top:1px solid var(--paper-line,#e5e0d6);${done || allGone ? 'opacity:.5;' : ''}`;
+
+  // 2) Duplicate: every student who sent this file, each with their own buttons
+  if (kind === 'dup') {
+    const people = parties.map((p, i) => `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:8px 0;border-top:1px dashed var(--paper-line,#e5e0d6);">
+          <div style="min-width:0;flex:1;font-family:${FONT};">
+            <div style="font-weight:700;font-size:14px;color:#1f1b16;word-break:break-word;">${esc(p.id || '(no id)')} · ${esc(p.email)}${p.deleted ? deletedTag : ''}</div>
+            <div style="font-size:12px;color:var(--paper-text-faint);">${esc([usesGroups(r.subject || view.subject) && normG(p.group) ? `Group ${normG(p.group)}` : '', when(p.at)].filter(Boolean).join(' · ') || ' ')}</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;flex:none;max-width:60%;">
+            ${p.deleted ? '' : `${p.url ? openPdfBtn(p.url) : ''}${whatsappFor({ id: p.id }, text, 'Student')}${p.subId ? deleteBtn(idx, i) : ''}`}
+          </div>
+        </div>`).join('');
+    return `
+    <div style="${wrapStyle}">
+      <div style="min-width:0;flex:1;">
+        <div style="font-family:${FONT};font-weight:700;font-size:15px;color:#1f1b16;word-break:break-word;">
+          ${esc(hwName(r))}${code}${badge}
         </div>
+        <div style="font-size:12.5px;color:var(--paper-text-faint);margin-top:2px;">The same file was sent by ${parties.length} students</div>
+        <div style="margin-top:6px;">${people}</div>
+        ${priorHtml}
+        ${pills}
+      </div>
+    </div>`;
+  }
+
+  // 1) Empty file and 3) answer sheet: one student
+  const p = parties[0];
+  return `
+    <div style="${wrapStyle}">
+      <div style="min-width:0;flex:1;">
+        <div style="font-family:${FONT};font-weight:700;font-size:15px;color:#1f1b16;word-break:break-word;">
+          ${esc(r.id || '(no id)')} · ${esc(r.email)}${badge}${p.deleted ? deletedTag : ''}
+        </div>
+        <div style="font-size:12.5px;margin-top:2px;">${esc(hwName(r))}${code}${grp(r)}
+          <span style="color:var(--paper-text-faint);">${esc(pages + detail)}${when(r) ? esc(' · ' + when(r)) : ''}</span></div>
+        ${priorHtml}
+        ${pills}
       </div>
       <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex:none;">
-        <a href="${esc(r.url)}" target="_blank" rel="noopener"
+        ${p.deleted ? '' : `<a href="${esc(r.url)}" target="_blank" rel="noopener"
            style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;font-family:${FONT};font-size:12.5px;font-weight:600;
            padding:6px 12px;border-radius:999px;background:#1f1b16;color:#fff;white-space:nowrap;">
           <i class="ti ti-file-type-pdf"></i> Open PDF ↗</a>
         ${whatsappFor(r, text, 'Student')}
-        ${otherBtn}
+        ${deleteBtn(idx, 0)}`}
       </div>
     </div>`;
 }
@@ -381,6 +439,48 @@ export async function btMark(idx, kind) {
     console.error(e);
     view.msg = "Couldn't save that (check your Firestore rules for the blankAcks collection). Nothing was changed.";
   }
+  render();
+}
+
+// The storage path of a student's file, only if it really is a student submission (nothing else is ever deleted)
+export function submissionPathOf(party) {
+  let path = party.path || '';
+  if (!path && party.url) {
+    const m = String(party.url).match(/\/o\/([^?]+)/);
+    if (m) { try { path = decodeURIComponent(m[1]); } catch (e) { path = ''; } }
+  }
+  return path.startsWith('student-submissions/') ? path : '';
+}
+
+// Delete a student's submission for good: the record AND the file. The student's homework then shows as not submitted.
+// idx = the flagged file, i = which student of that row (see partiesOf). Only writes: nothing is read.
+export async function btDelete(idx, i) {
+  const r = (view.rows || [])[idx];
+  if (!r || !state.isAdmin) return;
+  const party = partiesOf(r, kindOf(r))[i];
+  if (!party || party.deleted || !party.subId) return;
+  if (!window.confirm(`Delete the submission of ${party.id || '(no id)'} · ${party.email} for ${hwName(r)} for good?\n\nThe file is erased and the student will see this homework as missed. This cannot be undone.`)) return;
+  view.msg = '';
+  try {
+    await deleteDoc(doc(db, 'submissions', party.subId));
+  } catch (e) {
+    console.error(e);
+    view.msg = "Couldn't delete that submission. Nothing was changed.";
+    render();
+    return;
+  }
+  view.deleted.add(party.subId);
+  const path = submissionPathOf(party);
+  if (path) {
+    try { await deleteObject(ref(storage, path)); }
+    catch (e) { if (!(e && e.code === 'storage/object-not-found')) { console.error(e); view.msg = 'The submission was removed, but its file could not be erased from storage.'; } }
+  }
+  // remember on the flagged file that this student's copy is gone (so it still shows after Refresh)
+  if (!party.main && Array.isArray(r.dupOf)) {
+    const next = r.dupOf.map((o) => (o && o.subId === party.subId ? { ...o, deleted: true } : o));
+    try { await updateDoc(doc(db, 'submissions', r.subId), { dupOf: next }); r.dupOf = next; } catch (e) { console.warn('Could not note the deleted copy', e); }
+  }
+  toast('Submission deleted');
   render();
 }
 
@@ -516,6 +616,7 @@ window.btGroup = btGroup;
 window.btRefresh = btRefresh;
 window.btMark = btMark;
 window.btUndo = btUndo;
+window.btDelete = btDelete;
 window.btImport = btImport;
 window.btFile = btFile;
 window.btReadPaste = btReadPaste;

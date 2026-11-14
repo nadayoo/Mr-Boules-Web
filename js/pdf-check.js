@@ -7,7 +7,8 @@
 //                 question PDF that the teacher attached, and no page has any extra writing on top.
 //                 This mostly catches the sheet uploaded as it is (download -> upload). A re-printed, re-scaled or scanned
 //                 copy does not line up with the original and is NOT recognised: it is simply not flagged.
-// Both are only FLAGS: the student is asked "submit anyway?" and the teacher sees the file in the Blank files panel.
+//   3. "answer" : the file is the homework ANSWER sheet itself (see isAnswerSheet below): same file, byte for byte.
+// All three are only FLAGS: the student is asked "submit anyway?" and the teacher sees the file in the Blank files panel.
 // If anything goes wrong (pdf.js can't load, the question PDF can't be fetched, odd PDF, too slow) the result is
 // { ok: false } or the comparison is skipped, and the student is NOT stopped.
 
@@ -29,7 +30,8 @@ const TIMEOUT_MS = 30000;
 export const BLANK_PROMPT = 'This file looks empty: no writing was found on any page.\n\nSubmit it anyway?';
 export const COPY_PROMPT = 'This file looks like the homework sheet itself, with no answers added.\n\nSubmit it anyway?';
 export const DUP_PROMPT = 'This exact file has already been submitted by another student.\n\nPlease submit your own work. Submit it anyway?';
-export const promptFor = (check) => (check && check.kind === 'copy' ? COPY_PROMPT : BLANK_PROMPT);
+export const ANSWER_PROMPT = 'This file is the homework answer sheet, not your own work.\n\nPlease submit your own work. Submit it anyway?';
+export const promptFor = (check) => (check && check.kind === 'copy' ? COPY_PROMPT : (check && check.kind === 'answer' ? ANSWER_PROMPT : BLANK_PROMPT));
 
 // ---------------------------------------------------------------- pixels
 // Ink map of one page. data = RGBA pixels. Paper colour = the middle brightness of the page.
@@ -296,6 +298,48 @@ export async function fileSha256(file) {
     const digest = await globalThis.crypto.subtle.digest('SHA-256', await file.arrayBuffer());
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
   } catch (e) { return null; }
+}
+
+// ---------------------------------------------------------------- the answer sheet
+// Is the student's file the homework answer sheet, byte for byte (downloaded from the answers and uploaded again)?
+// `answers` = the post's answer files [{ url, kind, sha256? }]. Posts made after this feature carry the fingerprint (sha256) of
+// each answer PDF, so nothing is downloaded and nothing is read from the database: it is a comparison in memory.
+// Older posts have no fingerprint: their answer PDFs are downloaded once (and remembered for this page visit).
+// Any failure just means "not an answer sheet": the student is never stopped by it.
+const answerHashCache = new Map();         // url -> sha256 of that answer PDF ('' = could not be read)
+
+async function sha256OfBytes(buf) {
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function clearAnswerHashCache() { answerHashCache.clear(); }
+
+export async function isAnswerSheet(file, answers = [], { fetchFn = (typeof fetch === 'function' ? fetch : null), timeoutMs = 15000 } = {}) {
+  try {
+    const pdfs = (answers || []).filter((a) => a && a.kind !== 'image' && (a.sha256 || a.url));
+    if (!pdfs.length) return false;
+    const mine = await fileSha256(file);
+    if (!mine) return false;
+    return await withTimeout((async () => {
+      for (const a of pdfs) {
+        let h = a.sha256 || answerHashCache.get(a.url);
+        if (h === undefined && a.url && fetchFn) {
+          try { h = await sha256OfBytes(await fetchBytes(a.url, fetchFn)); } catch (e) { h = ''; }
+          answerHashCache.set(a.url, h);
+        }
+        if (h && h === mine) return true;
+      }
+      return false;
+    })(), timeoutMs);
+  } catch (e) { return false; }
+}
+
+// The check result of a file that IS the answer sheet, in the same shape as analyzePdf() so blankFields() saves it.
+// It is saved as blank + kind 'answer', so the Blank files panel finds it with the query it already uses.
+export function answerSheetCheck(prev) {
+  const p = prev && prev.ok ? prev : {};
+  return { ok: true, blank: true, kind: 'answer', pages: p.pages || 0, checked: p.checked || 0, inkPct: p.inkPct || 0, ref: p.ref || 'none' };
 }
 
 // The fields saved on the submission document

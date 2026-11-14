@@ -8,8 +8,9 @@ import { state } from './auth.js';
 // One short line per tool, matched on its label. A tool that is not listed here is shown without a line.
 const DESCRIPTIONS = [
   [/missed/i, 'Students who missed 2 or more lessons in a row (homework or attendance), with WhatsApp buttons.'],
-  [/blank/i, 'Homework PDFs that are empty, just the question sheet, or the same as another student’s file.'],
+  [/blank/i, 'Homework PDFs that are empty, a copy of another student’s file, or the answer sheet. You can delete them.'],
   [/fix\s*groups?/i, 'Move a student’s homework to a different group.'],
+  [/submit.*student/i, 'Hand in a homework for a student who has an excuse, after the deadline.'],
   [/import/i, 'Add students to the portal from a list.'],
 ];
 // Links to other places, shown under the tools. They open in a new tab.
