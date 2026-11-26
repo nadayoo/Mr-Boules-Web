@@ -583,6 +583,12 @@ export function renderMarks(subject, data) {
     return;
   }
 
+  // Admin only: the tag of the assistant who uploaded THIS mark, beside the exam name (marks uploaded before names were saved have none)
+  const rowTag = (item) => {
+    const tag = posterTagHtml(item, state.isAdmin);
+    return tag ? `<span style="margin-left:6px;">${tag}</span>` : '';
+  };
+
   el.innerHTML = groupMarksByQuiz(filteredData).map(folder => {
     const key = `${subject}|${folder.key}`;
     // Students have only a row or two per quiz, so their folders start open. Admins have a whole class, so they start closed.
@@ -624,7 +630,7 @@ export function renderMarks(subject, data) {
           <tbody>
             ${folder.items.map(item => `
               <tr>
-                <td>${esc(item.quiz)}</td>${state.isAdmin ? `<td>${esc(item.email)}</td>` : ''}
+                <td>${esc(item.quiz)}${rowTag(item)}</td>${state.isAdmin ? `<td>${esc(item.email)}</td>` : ''}
                 <td><span class="mark-badge">${esc(item.mark)}</span>${item.grade ? ` <span class="grade-badge">${esc(item.grade)}</span>` : ''}</td>
                 <td>
                   ${item.pdfUrl

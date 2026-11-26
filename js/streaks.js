@@ -89,7 +89,37 @@ function afterReset(lessonsAsc, ack) {
   return ack && ack.contactedThrough != null ? lessonsAsc.filter((L) => L > ack.contactedThrough) : lessonsAsc;
 }
 
-// acks = { homework: { email: { warnedThrough, contactedThrough } }, attendance: { ... } }
+// ---------- extra causes (each one is a separate row, with its own tick) ----------
+export const MIN_ATTENDANCE = 0.5;        // attended LESS than this share of their lessons -> warn the parents
+export const MIN_LESSONS_FOR_RATE = 4;    // not judged before this many lessons (1 missed out of 1 is not a pattern)
+
+// Under 50% attendance, counted over all of the student's lessons (not only the current run).
+// Ticked "Parents warned" -> hidden until they miss another lesson.
+function lowAttendance(lessonsAsc, isMissed, ack) {
+  const total = lessonsAsc.length;
+  if (total < MIN_LESSONS_FOR_RATE) return null;
+  const run = lessonsAsc.filter(isMissed);
+  const attended = total - run.length;
+  if (attended / total >= MIN_ATTENDANCE) return null;
+  const last = run[run.length - 1];
+  if (ack && ack.lowThrough != null && ack.lowThrough >= last) return null;          // already sent
+  return { cause: 'low', run, count: run.length, last, attended, total };
+}
+
+// Dodging the 3-in-a-row rule: miss 2, submit 1, miss 2 again. It must still be going on, so nothing after the
+// latest pair of misses, or one submission, or one submission and one miss.
+// Ticked "Parents warned" -> hidden until they complete another pair of misses.
+function skipPattern(lessonsAsc, isMissed, ack) {
+  const marks = lessonsAsc.map((L) => (isMissed(L) ? 'M' : 'S')).join('');
+  const found = marks.match(/(?<!M)(?:MMS)+MM(?=(?:SM?)?$)/);
+  if (!found) return null;
+  const run = lessonsAsc.slice(found.index, found.index + found[0].length).filter(isMissed);
+  const last = run[run.length - 1];
+  if (ack && ack.patternThrough != null && ack.patternThrough >= last) return null;  // already sent
+  return { cause: 'pattern', run, count: run.length, last };
+}
+
+// acks = { homework: { email: { warnedThrough, contactedThrough, patternThrough } }, attendance: { ..., lowThrough } }
 export function computeStreaks({ subject, students, posts, submissions, attendance, acks = {}, now = Date.now() }) {
   // ---------- who to check ----------
   const all = [];
@@ -179,6 +209,8 @@ export function computeStreaks({ subject, students, posts, submissions, attendan
   // ---------- streaks ----------
   const homework = [];
   const attendance_ = [];
+  const patternRows = [];
+  const lowRows = [];
 
   for (const s of roster) {
     const g = topKey(groupVotes[s.email] || {});
@@ -214,6 +246,8 @@ export function computeStreaks({ subject, students, posts, submissions, attendan
     const hwRun = trailingRun(afterReset(hwLessons, hwAck), (L) => !mySubmitted.has(L));
     const hwLevel = levelFor(hwRun, hwAck);
     if (hwLevel) homework.push({ id: s.id, email: s.email, group: g, tabGroup: hwTabGroup, run: hwRun, count: hwRun.length, last: hwRun[hwRun.length - 1], level: hwLevel });
+    const skip = skipPattern(afterReset(hwLessons, hwAck), (L) => !mySubmitted.has(L), hwAck);
+    if (skip) patternRows.push({ id: s.id, email: s.email, group: g, tabGroup: hwTabGroup, level: 'parentWarn', ...skip });
 
     // attendance
     const attLessons = [];
@@ -227,6 +261,8 @@ export function computeStreaks({ subject, students, posts, submissions, attendan
     const attRun = trailingRun(afterReset(attLessons, attAck), (L) => !att[L].present.has(s.email));
     const attLevel = levelFor(attRun, attAck);
     if (attLevel) attendance_.push({ id: s.id, email: s.email, group: g, tabGroup: attTabGroup, run: attRun, count: attRun.length, last: attRun[attRun.length - 1], level: attLevel });
+    const low = lowAttendance(attLessons, (L) => !att[L].present.has(s.email), attAck);
+    if (low) lowRows.push({ id: s.id, email: s.email, group: g, tabGroup: attTabGroup, level: 'parentWarn', ...low });
   }
 
   const order = (a, b) =>
@@ -235,6 +271,10 @@ export function computeStreaks({ subject, students, posts, submissions, attendan
     String(a.id).localeCompare(String(b.id));
   homework.sort(order);
   attendance_.sort(order);
+  // the extra causes go after the rows above
+  const byId = (a, b) => String(a.id).localeCompare(String(b.id));
+  homework.push(...patternRows.sort(byId));
+  attendance_.push(...lowRows.sort((a, b) => a.attended / a.total - b.attended / b.total || byId(a, b)));
 
   return {
     homework,

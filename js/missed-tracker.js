@@ -1,5 +1,6 @@
-// Admin tool: students who have missed 2 / 3+ lessons in a row (homework and attendance).
-// Saved in the database: only the ticks ("warning sent" / "parents contacted"), shared by all admins.
+// Admin tool: students who have missed 2 / 3+ lessons in a row (homework and attendance),
+// attended under 50% of their lessons, or keep skipping two homeworks between submissions.
+// Saved in the database: only the ticks ("warning sent" / "parents contacted" / "parents warned"), shared by all admins.
 // Kept in this browser only: the phone numbers used by the WhatsApp buttons.
 import { db, esc, toast } from './config.js';
 import {
@@ -34,6 +35,32 @@ const MESSAGE = {
     attendance: (r, me) => `${INTRO(me)} I would like to inform you that your child has been absent from class ${times(r.count)} in a row. Kindly ensure that they attend the upcoming lessons. ${THANKS}`,
   },
 };
+
+// Parent messages for the extra causes
+const CAUSE_MESSAGE = {
+  low: (r, me) => `${INTRO(me)} I would like to inform you that your child has attended only ${r.attended} of ${r.total} lessons, which is less than half. Kindly ensure that they attend the upcoming lessons regularly. ${THANKS}`,
+  pattern: (r, me) => `${INTRO(me)} I would like to inform you that your child has repeatedly missed two homework submissions, submitted one, and then missed two again (missed: ${fmtLessons(r.run)}). Submitting only occasionally is not enough. Kindly ensure that every homework is submitted on time. ${THANKS}`,
+};
+// The tick saved for each extra cause, kept apart from the in-a-row ticks
+const CAUSE_FIELD = { low: 'lowThrough', pattern: 'patternThrough' };
+const rowKey = (r) => `${view.tab}|${r.email}${r.cause ? `|${r.cause}` : ''}`;
+
+// The tag next to each student: why they are on the list
+const TAG = {
+  contact: { label: '3+ in a row', color: '#b3261e' },
+  warn: { label: '2 in a row', color: '#8a6d1d' },
+  low: { label: 'Under 50%', color: '#1565c0' },
+  pattern: { label: 'Skip pattern', color: '#6a3fa0' },
+};
+function tagHtml(r) {
+  const t = TAG[r.cause || r.level];
+  return `<span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px;color:#fff;background:${t.color};vertical-align:middle;white-space:nowrap;">${t.label}</span>`;
+}
+function detailText(r) {
+  if (r.cause === 'low') return `Attended ${r.attended} of ${r.total} (${Math.floor((r.attended / r.total) * 100)}%) · missed ${fmtLessons(r.run)}`;
+  if (r.cause === 'pattern') return `Skips 2, submits 1: missed ${fmtLessons(r.run)}`;
+  return `Missed ${r.count} in a row: ${fmtLessons(r.run)}`;
+}
 
 // "farah@gmail.com" -> "Farah"
 function adminName() {
@@ -104,6 +131,10 @@ export async function openMissedTracker() {
       <span style="color:#b3261e;font-weight:600;">3 or more in a row: contact the parents.</span>
       &nbsp;·&nbsp;
       <span style="color:#8a6d1d;font-weight:600;">2 in a row: warn the student.</span>
+      &nbsp;·&nbsp;
+      <span style="color:#1565c0;font-weight:600;">Under 50% attendance: warn the parents.</span>
+      &nbsp;·&nbsp;
+      <span style="color:#6a3fa0;font-weight:600;">Skipping 2, submitting 1, skipping 2: warn the parents.</span>
       <div style="margin-top:4px;">Tick the box once you've done it. It is saved for all admins and the student leaves the list on the next refresh.
       After a warning, one more missed lesson makes them "Contact parents". After the parents are contacted, counting starts again from zero.</div>
     </div>
@@ -220,6 +251,7 @@ async function load(force = false) {
 const LEVEL_STYLE = {
   contact: { label: 'Contact parents', bg: '#fdecea', fg: '#b3261e' },
   warn: { label: 'Warn student', bg: '#fff4d6', fg: '#8a6d1d' },
+  parentWarn: { label: 'Warn parents', bg: '#e8f0fb', fg: '#1565c0' },
 };
 
 function waButton(href, label) {
@@ -229,12 +261,16 @@ function waButton(href, label) {
     <i class="ti ti-brand-whatsapp"></i> ${esc(label)}</a>`;
 }
 
-// "Contact parents" rows get the parent's number; "Warn student" rows get the student's number
+// "Contact parents" and "Warn parents" rows get the parent's number; "Warn student" rows get the student's number
 function whatsappHtml(r) {
   if (!view.contacts) return '';
   const c = lookupContact(view.contacts, r);
   const none = (what) => `<span style="font-family:${FONT};font-size:11.5px;color:#9a9288;">No ${what} number</span>`;
   const me = adminName();
+  if (r.cause) {
+    if (!c || !c.parent) return none('parent');
+    return waButton(waLink(c.parent, CAUSE_MESSAGE[r.cause](r, me)), 'Parent');
+  }
   if (r.level === 'contact') {
     if (!c || !c.parent) return none('parent');
     return waButton(waLink(c.parent, MESSAGE.parent[view.tab](r, me)), 'Parent');
@@ -269,8 +305,8 @@ function groupTabsHtml(rows) {
 
 function rowHtml(r, idx) {
   const st = LEVEL_STYLE[r.level];
-  const sent = !!view.sent[`${view.tab}|${r.email}`];
-  const boxLabel = r.level === 'contact' ? 'Parents contacted' : 'Warning sent';
+  const sent = !!view.sent[rowKey(r)];
+  const boxLabel = r.cause ? 'Parents warned' : r.level === 'contact' ? 'Parents contacted' : 'Warning sent';
   return `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:12px 0;border-top:1px solid var(--paper-line,#e5e0d6);${sent ? 'opacity:.55;' : ''}">
       <div style="display:flex;gap:10px;align-items:flex-start;min-width:0;flex:1;">
@@ -278,9 +314,9 @@ function rowHtml(r, idx) {
           onchange="window.mtMark(${idx}, this.checked)" />
         <div style="min-width:0;cursor:pointer;" onclick="document.getElementById('mt-chk-${idx}').click()">
           <div style="font-family:${FONT};font-weight:700;font-size:15px;color:#1f1b16;word-break:break-word;">
-            ${esc(r.id || '(no id)')} · ${esc(r.email)}
+            ${esc(r.id || '(no id)')} · ${esc(r.email)}${tagHtml(r)}
           </div>
-          <div style="font-size:12.5px;color:var(--paper-text-faint);margin-top:2px;">Missed ${r.count} in a row: ${esc(fmtLessons(r.run))}${groupNote(r)}</div>
+          <div style="font-size:12.5px;color:var(--paper-text-faint);margin-top:2px;">${esc(detailText(r))}${groupNote(r)}</div>
           <div style="font-size:11.5px;color:var(--paper-text-faint);">${sent ? '✓ ' + boxLabel + ' (leaves the list on refresh)' : 'Tick when: ' + boxLabel.toLowerCase()}</div>
         </div>
       </div>
@@ -310,6 +346,7 @@ function render() {
   const visible = rows.filter(inGroup);
   const contact = visible.filter((x) => x.level === 'contact');
   const warn = visible.filter((x) => x.level === 'warn');
+  const parentWarn = visible.filter((x) => x.level === 'parentWarn');
 
   const notes = [];
   notes.push(`${r.meta.checked} students checked.`);
@@ -329,7 +366,7 @@ function render() {
 
   el('mt-body').innerHTML =
     (visible.length
-      ? section('Contact the parents', contact) + section('Warn the student', warn)
+      ? section('Contact the parents', contact) + section('Warn the student', warn) + section('Warn the parents', parentWarn)
       : `<div style="font-size:13px;padding:10px 0;">Nobody ${rows.length ? 'in this group ' : ''}has missed 2 or more in a row.</div>`) +
     `<div style="font-size:11.5px;color:var(--paper-text-faint);margin-top:14px;">${notes.join(' ')}</div>`;
 }
@@ -339,8 +376,8 @@ export async function mtMark(idx, checked) {
   const rows = view.tab === 'homework' ? view.result.homework : view.result.attendance;
   const r = rows[idx];
   if (!r) return;
-  const key = `${view.tab}|${r.email}`;
-  const field = r.level === 'contact' ? 'contactedThrough' : 'warnedThrough';
+  const key = rowKey(r);
+  const field = r.cause ? CAUSE_FIELD[r.cause] : r.level === 'contact' ? 'contactedThrough' : 'warnedThrough';
   const ref = doc(db, 'missedAcks', `${view.subject}_${view.tab}_${r.email}`);
   const who = state.userEmail || 'admin';
   const box = el(`mt-chk-${idx}`);
@@ -350,7 +387,7 @@ export async function mtMark(idx, checked) {
       const prev = ((view.acks[view.tab] || {})[r.email] || {})[field];     // so unticking can restore it
       await setDoc(ref, {
         subject: view.subject, type: view.tab, email: r.email,
-        [field]: r.last, lastAction: r.level, updatedBy: who, updatedAt: serverTimestamp(),
+        [field]: r.last, lastAction: r.cause || r.level, updatedBy: who, updatedAt: serverTimestamp(),
       }, { merge: true });
       view.sent[key] = { field, prev };
     } else {
