@@ -1,5 +1,5 @@
 // Admin tool: students who have missed 2 / 3+ lessons in a row (homework and attendance),
-// attended under 50% of their lessons, or keep skipping two homeworks between submissions.
+// submitted / attended under 50% of their lessons, or keep skipping two lessons between the ones they do.
 // Saved in the database: only the ticks ("warning sent" / "parents contacted" / "parents warned"), shared by all admins.
 // Kept in this browser only: the phone numbers used by the WhatsApp buttons.
 import { db, esc, toast } from './config.js';
@@ -38,8 +38,14 @@ const MESSAGE = {
 
 // Parent messages for the extra causes
 const CAUSE_MESSAGE = {
-  low: (r, me) => `${INTRO(me)} I would like to inform you that your child has attended only ${r.attended} of ${r.total} lessons, which is less than half. Kindly ensure that they attend the upcoming lessons regularly. ${THANKS}`,
-  pattern: (r, me) => `${INTRO(me)} I would like to inform you that your child has repeatedly missed two homework submissions, submitted one, and then missed two again (missed: ${fmtLessons(r.run)}). Submitting only occasionally is not enough. Kindly ensure that every homework is submitted on time. ${THANKS}`,
+  homework: {
+    low: (r, me) => `${INTRO(me)} I would like to inform you that your child has submitted only ${r.done} of ${r.total} homeworks, which is less than half. Kindly ensure that the upcoming homework is submitted regularly. ${THANKS}`,
+    pattern: (r, me) => `${INTRO(me)} I would like to inform you that your child has repeatedly missed two homework submissions, submitted one, and then missed two again (missed: ${fmtLessons(r.run)}). Submitting only occasionally is not enough. Kindly ensure that every homework is submitted on time. ${THANKS}`,
+  },
+  attendance: {
+    low: (r, me) => `${INTRO(me)} I would like to inform you that your child has attended only ${r.done} of ${r.total} lessons, which is less than half. Kindly ensure that they attend the upcoming lessons regularly. ${THANKS}`,
+    pattern: (r, me) => `${INTRO(me)} I would like to inform you that your child has repeatedly missed two classes, attended one, and then missed two again (missed: ${fmtLessons(r.run)}). Attending only occasionally is not enough. Kindly ensure that they attend every lesson. ${THANKS}`,
+  },
 };
 // The tick saved for each extra cause, kept apart from the in-a-row ticks
 const CAUSE_FIELD = { low: 'lowThrough', pattern: 'patternThrough' };
@@ -57,8 +63,9 @@ function tagHtml(r) {
   return `<span style="font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px;color:#fff;background:${t.color};vertical-align:middle;white-space:nowrap;">${t.label}</span>`;
 }
 function detailText(r) {
-  if (r.cause === 'low') return `Attended ${r.attended} of ${r.total} (${Math.floor((r.attended / r.total) * 100)}%) · missed ${fmtLessons(r.run)}`;
-  if (r.cause === 'pattern') return `Skips 2, submits 1: missed ${fmtLessons(r.run)}`;
+  const hw = view.tab === 'homework';
+  if (r.cause === 'low') return `${hw ? 'Submitted' : 'Attended'} ${r.done} of ${r.total} (${Math.floor((r.done / r.total) * 100)}%) · missed ${fmtLessons(r.run)}`;
+  if (r.cause === 'pattern') return `Skips 2, ${hw ? 'submits' : 'attends'} 1: missed ${fmtLessons(r.run)}`;
   return `Missed ${r.count} in a row: ${fmtLessons(r.run)}`;
 }
 
@@ -132,9 +139,9 @@ export async function openMissedTracker() {
       &nbsp;·&nbsp;
       <span style="color:#8a6d1d;font-weight:600;">2 in a row: warn the student.</span>
       &nbsp;·&nbsp;
-      <span style="color:#1565c0;font-weight:600;">Under 50% attendance: warn the parents.</span>
+      <span style="color:#1565c0;font-weight:600;">Under 50% submitted / attended: warn the parents.</span>
       &nbsp;·&nbsp;
-      <span style="color:#6a3fa0;font-weight:600;">Skipping 2, submitting 1, skipping 2: warn the parents.</span>
+      <span style="color:#6a3fa0;font-weight:600;">Missing 2, doing 1, missing 2: warn the parents.</span>
       <div style="margin-top:4px;">Tick the box once you've done it. It is saved for all admins and the student leaves the list on the next refresh.
       After a warning, one more missed lesson makes them "Contact parents". After the parents are contacted, counting starts again from zero.</div>
     </div>
@@ -269,7 +276,7 @@ function whatsappHtml(r) {
   const me = adminName();
   if (r.cause) {
     if (!c || !c.parent) return none('parent');
-    return waButton(waLink(c.parent, CAUSE_MESSAGE[r.cause](r, me)), 'Parent');
+    return waButton(waLink(c.parent, CAUSE_MESSAGE[view.tab][r.cause](r, me)), 'Parent');
   }
   if (r.level === 'contact') {
     if (!c || !c.parent) return none('parent');
